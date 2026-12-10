@@ -379,7 +379,7 @@ class ANSSymbolReader {
   JXL_INLINE size_t
   ReadHybridUintInlined(size_t ctx, BitReader* JXL_RESTRICT br,
                         const std::vector<uint8_t>& context_map) {
-    return ReadHybridUintClustered<uses_lz77>(context_map[ctx], br);
+    return ReadHybridUintClusteredMaybeInlined<uses_lz77>(context_map[ctx], br);
   }
 
   // not inlined, for use in non-hot paths
