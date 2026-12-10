@@ -32,6 +32,7 @@
 #define HWY_TARGET_INCLUDE "lib/jxl/enc_adaptive_quantization.cc"
 #include <hwy/foreach_target.h>
 #include <hwy/highway.h>
+#include <hwy/contrib/math/math-inl.h>
 
 #include "lib/jxl/ac_strategy.h"
 #include "lib/jxl/base/common.h"
@@ -535,7 +536,36 @@ struct AdaptiveQuantizationImpl {
         const float val = kMul / (diff + kOffset);
         mask1x1_out[x] = (val > 0.0f) ? val : std::numeric_limits<float>::min();
       };
-      for (size_t x = x_start_1x1; x < x_end_1x1; ++x) {
+      size_t x = x_start_1x1;
+      // First pixel of the row.
+      if (x == 0 && x < x_end_1x1) {
+        scalar_pixel1x1(x);
+        ++x;
+      }
+      // SIMD over the interior; the scalar code above handles both ends.
+      const size_t x_simd_end = std::min(x_end_1x1, xsize);
+      const auto gamma_offset_v = Set(df, match_gamma_offset);
+      const auto quarter_v = Set(df, 0.25f);
+      const auto kOne = Set(df, 1.0f);
+      const auto kOffset1x1 = Set(df, 0.01f);
+      const auto kTiny = Set(df, std::numeric_limits<float>::min());
+      for (; x + Lanes(df) < x_simd_end; x += Lanes(df)) {
+        const auto in = LoadU(df, row_in + x);
+        const auto in_r = LoadU(df, row_in + x + 1);
+        const auto in_l = LoadU(df, row_in + x - 1);
+        const auto in_b = LoadU(df, row_in1 + x);
+        const auto in_t = LoadU(df, row_in2 + x);
+        const auto base =
+            Mul(quarter_v, Add(Add(Add(in_t, in_b), in_l), in_r));
+        const auto gammac =
+            RatioOfDerivativesOfCubicRootToSimpleGamma</*invert=*/false>(
+                df, Add(in, gamma_offset_v));
+        auto diff = hwy::HWY_NAMESPACE::Abs(Mul(gammac, Sub(in, base)));
+        diff = hwy::HWY_NAMESPACE::Log1p(df, diff);
+        const auto val = Div(kOne, Add(diff, kOffset1x1));
+        StoreU(IfThenElse(Gt(val, Zero(df)), val, kTiny), df, mask1x1_out + x);
+      }
+      for (; x < x_end_1x1; ++x) {
         scalar_pixel1x1(x);
       }
     }
