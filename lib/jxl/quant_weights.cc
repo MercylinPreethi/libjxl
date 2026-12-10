@@ -106,20 +106,37 @@ float Mult(float v) {
 
 using DF4 = HWY_CAPPED(float, 4);
 
-hwy::HWY_NAMESPACE::Vec<DF4> InterpolateVec(
-    hwy::HWY_NAMESPACE::Vec<DF4> scaled_pos, const float* array) {
-  HWY_CAPPED(int32_t, 4) di;
+template <class DF>
+hwy::HWY_NAMESPACE::Vec<DF> InterpolateVec(
+    DF df, hwy::HWY_NAMESPACE::Vec<DF> scaled_pos, const float* array) {
+  const hwy::HWY_NAMESPACE::RebindToSigned<DF> di;
 
   auto idx = ConvertTo(di, scaled_pos);
 
-  auto frac = Sub(scaled_pos, ConvertTo(DF4(), idx));
+  auto frac = Sub(scaled_pos, ConvertTo(df, idx));
 
   // TODO(veluca): in theory, this could be done with 8 TableLookupBytes, but
   // it's probably slower.
-  auto a = GatherIndex(DF4(), array, idx);
-  auto b = GatherIndex(DF4(), array + 1, idx);
+  auto a = GatherIndex(df, array, idx);
+  auto b = GatherIndex(df, array + 1, idx);
 
-  return Mul(a, FastPowf(DF4(), Div(b, a), frac));
+  return Mul(a, FastPowf(df, Div(b, a), frac));
+}
+
+// One row of weights; every lane is computed independently, so the result does
+// not depend on the vector width.
+template <class DF>
+void GetQuantWeightsRow(DF df, size_t num_bands, const float* bands,
+                        float rcpcol, float dy2, size_t COLS,
+                        float* JXL_RESTRICT out) {
+  const auto iota = hwy::HWY_NAMESPACE::Iota(df, 0);
+  for (uint32_t x = 0; x < COLS; x += Lanes(df)) {
+    auto dx = Mul(Add(Set(df, x), iota), Set(df, rcpcol));
+    auto scaled_distance = Sqrt(MulAdd(dx, dx, Set(df, dy2)));
+    auto weight = num_bands == 1 ? Set(df, bands[0])
+                                 : InterpolateVec(df, scaled_distance, bands);
+    StoreU(weight, df, out + x);
+  }
 }
 
 // Computes quant weights for a COLS*ROWS-sized transform, using num_bands
@@ -142,17 +159,17 @@ Status GetQuantWeights(
     float rcpcol = scale / (COLS - 1);
     float rcprow = scale / (ROWS - 1);
     JXL_ENSURE(COLS >= Lanes(DF4()));
-    HWY_ALIGN float l0123[4] = {0, 1, 2, 3};
+    const HWY_FULL(float) df_full;
+    const bool use_full = COLS % Lanes(df_full) == 0;
     for (uint32_t y = 0; y < ROWS; y++) {
       float dy = y * rcprow;
       float dy2 = dy * dy;
-      for (uint32_t x = 0; x < COLS; x += Lanes(DF4())) {
-        auto dx =
-            Mul(Add(Set(DF4(), x), Load(DF4(), l0123)), Set(DF4(), rcpcol));
-        auto scaled_distance = Sqrt(MulAdd(dx, dx, Set(DF4(), dy2)));
-        auto weight = num_bands == 1 ? Set(DF4(), bands[0])
-                                     : InterpolateVec(scaled_distance, bands);
-        StoreU(weight, DF4(), out + c * COLS * ROWS + y * COLS + x);
+      float* JXL_RESTRICT row_out = out + c * COLS * ROWS + y * COLS;
+      if (use_full) {
+        GetQuantWeightsRow(df_full, num_bands, bands, rcpcol, dy2, COLS,
+                           row_out);
+      } else {
+        GetQuantWeightsRow(DF4(), num_bands, bands, rcpcol, dy2, COLS, row_out);
       }
     }
   }
