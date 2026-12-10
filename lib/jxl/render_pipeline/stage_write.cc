@@ -52,6 +52,7 @@ using hwy::HWY_NAMESPACE::Or;
 using hwy::HWY_NAMESPACE::Rebind;
 using hwy::HWY_NAMESPACE::RebindToSigned;
 using hwy::HWY_NAMESPACE::RebindToUnsigned;
+using hwy::HWY_NAMESPACE::Reverse;
 using hwy::HWY_NAMESPACE::ShiftLeftSame;
 using hwy::HWY_NAMESPACE::ShiftRightSame;
 using hwy::HWY_NAMESPACE::VFromD;
@@ -523,19 +524,35 @@ class WriteToOutputStage : public RenderPipelineStage {
 
   void FlipX(const Output& out, size_t thread_id, size_t len, size_t* xstart,
              const float** line_buffers) const {
+    const HWY_FULL(float) d;
+    const size_t N = Lanes(d);
     float* temp_in[4];
     for (size_t c = 0; c < out.num_channels_; ++c) {
       size_t tix = thread_id * main_.num_channels_ + c;
       temp_in[c] = temp_in_[tix].address<float>();
-      if (temp_in[c] != line_buffers[c]) {
-        memcpy(temp_in[c], line_buffers[c], sizeof(float) * len);
-      }
-    }
-    size_t last = (len - 1u);
-    size_t num = (len / 2);
-    for (size_t i = 0; i < num; ++i) {
-      for (size_t c = 0; c < out.num_channels_; ++c) {
-        std::swap(temp_in[c][i], temp_in[c][last - i]);
+      const float* JXL_RESTRICT src = line_buffers[c];
+      float* dst = temp_in[c];
+      if (dst != src) {
+        // Reverse straight from the input row into the temporary row.
+        size_t i = 0;
+        for (; i + N <= len; i += N) {
+          StoreU(Reverse(d, LoadU(d, src + len - N - i)), d, dst + i);
+        }
+        for (; i < len; ++i) {
+          dst[i] = src[len - 1u - i];
+        }
+      } else {
+        // Already in the temporary row: swap vectors from both ends.
+        size_t i = 0;
+        for (; 2 * (i + N) <= len; i += N) {
+          const auto a = LoadU(d, dst + i);
+          const auto b = LoadU(d, dst + len - N - i);
+          StoreU(Reverse(d, b), d, dst + i);
+          StoreU(Reverse(d, a), d, dst + len - N - i);
+        }
+        for (size_t j = i; j < len / 2; ++j) {
+          std::swap(dst[j], dst[len - 1u - j]);
+        }
       }
     }
     for (size_t c = 0; c < out.num_channels_; ++c) {
